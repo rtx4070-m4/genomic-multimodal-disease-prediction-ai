@@ -1,0 +1,400 @@
+# ============================================================
+# Multimodal Genomic-Clinical AI — Kubernetes Manifests
+# Includes: Namespace, ConfigMap, Secrets, Deployments,
+#           Services, PVCs, HPA, Ingress
+# ============================================================
+
+---
+# ─────────────────────────────────────────────────────────────
+# Namespace
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: genomicai
+  labels:
+    app.kubernetes.io/name: genomicai
+    app.kubernetes.io/version: "1.0.0"
+
+---
+# ─────────────────────────────────────────────────────────────
+# ConfigMap — shared environment
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: genomicai-config
+  namespace: genomicai
+data:
+  LOG_LEVEL: "info"
+  MODEL_DIR: "/app/checkpoints"
+  RESULTS_DIR: "/app/results"
+  PYTHONPATH: "/app"
+  API_URL: "http://genomicai-api-service:8000"
+
+---
+# ─────────────────────────────────────────────────────────────
+# Secret — database credentials
+# (In production: use Vault or Sealed Secrets)
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Secret
+metadata:
+  name: genomicai-db-secret
+  namespace: genomicai
+type: Opaque
+stringData:
+  POSTGRES_USER: "genomicai"
+  POSTGRES_PASSWORD: "genomicai_secret_change_me"
+  POSTGRES_DB: "genomicai"
+  DATABASE_URL: "postgresql://genomicai:genomicai_secret_change_me@genomicai-postgres-service:5432/genomicai"
+
+---
+# ─────────────────────────────────────────────────────────────
+# PersistentVolumeClaim — PostgreSQL data
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: genomicai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: standard
+
+---
+# PVC — model checkpoints
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: checkpoints-pvc
+  namespace: genomicai
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: standard
+
+---
+# PVC — results / artifacts
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: results-pvc
+  namespace: genomicai
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: standard
+
+---
+# ─────────────────────────────────────────────────────────────
+# PostgreSQL StatefulSet
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: genomicai-postgres
+  namespace: genomicai
+spec:
+  serviceName: genomicai-postgres-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: genomicai-postgres
+  template:
+    metadata:
+      labels:
+        app: genomicai-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15-alpine
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: genomicai-db-secret
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "genomicai", "-d", "genomicai"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "genomicai", "-d", "genomicai"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+      volumes:
+        - name: postgres-storage
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+
+---
+# PostgreSQL Service (ClusterIP)
+apiVersion: v1
+kind: Service
+metadata:
+  name: genomicai-postgres-service
+  namespace: genomicai
+spec:
+  selector:
+    app: genomicai-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+  type: ClusterIP
+
+---
+# ─────────────────────────────────────────────────────────────
+# API Deployment
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: genomicai-api
+  namespace: genomicai
+  labels:
+    app: genomicai-api
+    version: "1.0.0"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: genomicai-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: genomicai-api
+        version: "1.0.0"
+    spec:
+      containers:
+        - name: api
+          image: genomicai/api:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: genomicai-config
+            - secretRef:
+                name: genomicai-db-secret
+          volumeMounts:
+            - name: checkpoints
+              mountPath: /app/checkpoints
+            - name: results
+              mountPath: /app/results
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 40
+            periodSeconds: 30
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+      volumes:
+        - name: checkpoints
+          persistentVolumeClaim:
+            claimName: checkpoints-pvc
+        - name: results
+          persistentVolumeClaim:
+            claimName: results-pvc
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: genomicai-api
+                topologyKey: kubernetes.io/hostname
+
+---
+# API Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: genomicai-api-service
+  namespace: genomicai
+spec:
+  selector:
+    app: genomicai-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+  type: ClusterIP
+
+---
+# API HorizontalPodAutoscaler
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: genomicai-api-hpa
+  namespace: genomicai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: genomicai-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+---
+# ─────────────────────────────────────────────────────────────
+# Dashboard Deployment
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: genomicai-dashboard
+  namespace: genomicai
+  labels:
+    app: genomicai-dashboard
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: genomicai-dashboard
+  template:
+    metadata:
+      labels:
+        app: genomicai-dashboard
+    spec:
+      containers:
+        - name: dashboard
+          image: genomicai/dashboard:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8501
+          envFrom:
+            - configMapRef:
+                name: genomicai-config
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 30
+            periodSeconds: 20
+
+---
+# Dashboard Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: genomicai-dashboard-service
+  namespace: genomicai
+spec:
+  selector:
+    app: genomicai-dashboard
+  ports:
+    - name: http
+      port: 8501
+      targetPort: 8501
+  type: ClusterIP
+
+---
+# ─────────────────────────────────────────────────────────────
+# Ingress (nginx)
+# ─────────────────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: genomicai-ingress
+  namespace: genomicai
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+    - hosts:
+        - genomicai.example.com
+      secretName: genomicai-tls
+  rules:
+    - host: genomicai.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: genomicai-api-service
+                port:
+                  number: 8000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: genomicai-dashboard-service
+                port:
+                  number: 8501

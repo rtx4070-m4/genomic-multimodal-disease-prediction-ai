@@ -1,0 +1,145 @@
+# ============================================================
+# Multimodal Genomic-Clinical AI — Docker Compose
+# Services: api, dashboard, postgres, pgadmin (optional)
+# ============================================================
+
+version: "3.9"
+
+services:
+
+  # ──────────────────────────────────────────────────────────
+  # PostgreSQL Database
+  # ──────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: genomicai_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: genomicai
+      POSTGRES_USER: genomicai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-genomicai_secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U genomicai -d genomicai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - genomicai_net
+
+  # ──────────────────────────────────────────────────────────
+  # FastAPI Inference Server
+  # ──────────────────────────────────────────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+      target: api
+    container_name: genomicai_api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://genomicai:${POSTGRES_PASSWORD:-genomicai_secret}@postgres:5432/genomicai
+      MODEL_DIR: /app/checkpoints
+      RESULTS_DIR: /app/results
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PYTHONPATH: /app
+    volumes:
+      - checkpoints:/app/checkpoints
+      - results:/app/results
+      - data_volume:/app/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - genomicai_net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # ──────────────────────────────────────────────────────────
+  # Streamlit Dashboard
+  # ──────────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+      target: dashboard
+    container_name: genomicai_dashboard
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - genomicai_net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # ──────────────────────────────────────────────────────────
+  # PgAdmin (optional — remove in production)
+  # ──────────────────────────────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:7
+    container_name: genomicai_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@genomicai.local
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-pgadmin_secret}
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    networks:
+      - genomicai_net
+    profiles:
+      - dev   # only started with: docker compose --profile dev up
+
+# ──────────────────────────────────────────────────────────
+# Volumes
+# ──────────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+    driver: local
+  checkpoints:
+    driver: local
+  results:
+    driver: local
+  data_volume:
+    driver: local
+  pgadmin_data:
+    driver: local
+
+# ──────────────────────────────────────────────────────────
+# Networks
+# ──────────────────────────────────────────────────────────
+networks:
+  genomicai_net:
+    driver: bridge
